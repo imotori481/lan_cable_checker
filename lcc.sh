@@ -3,6 +3,8 @@
 # 2台のUbuntu 24.04で同じスクリプトを起動し、どちらからでも計測できる。
 #
 # 使い方: ./lcc.sh [-t 秒数] [-y] <インターフェース名>
+#         ./lcc.sh -p 相手IP [-m 経路の上限Mbps] [-t 秒数] [-y] <インターフェース名>
+#                        （既存のLANのまま、ハブ経由で計測する）
 #         ./lcc.sh -l    （有線ポートの一覧と対応速度を表示するだけ）
 
 set -uo pipefail
@@ -13,6 +15,8 @@ readonly IPERF_PORT=5201
 readonly CARRIER_TIMEOUT=20   # 差し替え後にリンクアップを待つ秒数
 readonly PEER_RETRY=10        # 相手の検出を試す回数（1秒間隔）
 readonly OK_RATIO=90          # 実測がリンク速度の何%以上なら正常とみなすか
+readonly LAN_TIMEOUT=30       # LANモードで、差し替え後に相手と通信できるまで待つ秒数
+readonly LAN_PATH_MAX=1000    # LANモードで -m を省いたときの経路の上限（Mbps）
 
 SCRIPT_DIR=$(dirname "$(readlink -f "$0")")
 readonly RESULT_DIR="$SCRIPT_DIR/results"
@@ -26,18 +30,25 @@ LCC_UUID=""
 SERVER_PID=""
 PEER=""
 LOCAL_MAX=""
+LAN_MODE=0    # 1なら既存のLANのまま、-p で指定した相手と計測する
+PATH_MAX=""   # LANモードの経路の上限（Mbps）。実測の判定に使う
 CLEANED=0
 
 usage() {
     cat <<EOF
 使い方: $0 [-t 秒数] [-y] <インターフェース名>
+        $0 -p 相手IP [-m 経路の上限Mbps] [-t 秒数] [-y] <インターフェース名>
         $0 -l
 
   -l       有線ポートの一覧と対応速度を表示する。設定は何も変えない
+  -p IP    LANモード。接続を切り替えず、今のLANのままハブ経由で相手のIPv4アドレスと計測する
+  -m Mbps  LANモードで、経路のどこか（ハブや相手のPC）が出せる上限。
+           実測がこの値の${OK_RATIO}%未満なら不良とみなす（既定: $LAN_PATH_MAX）
   -t 秒数  iperf3の1方向あたりの計測秒数（既定: $DURATION）
   -y       開始前の確認を省く
 
 2台のPCで同じように起動する。どちらのPCからでも計測を始められる。
+LANモードでは、検査するケーブルを差し替える側のPCから計測を始める。
 インターフェース名は ip -br link で確認する。
 EOF
 }
@@ -51,12 +62,16 @@ die() {
 
 check_commands() {
     local missing=() c
-    for c in iperf3 ethtool jq nmcli ping ip ss timeout findmnt; do
+    local cmds=(iperf3 ethtool jq ping ip ss timeout findmnt)
+    ((LAN_MODE)) || cmds+=(nmcli)   # LANモードは接続を切り替えないのでnmcliは要らない
+    for c in "${cmds[@]}"; do
         command -v "$c" >/dev/null 2>&1 || missing+=("$c")
     done
     if ((${#missing[@]})); then
         echo "足りないコマンド: ${missing[*]}" >&2
         echo "次で入れる: sudo apt install iperf3 ethtool jq" >&2
+        [[ " ${missing[*]} " == *" nmcli "* ]] &&
+            echo "nmcliが無いPCでは -p 相手IP を付けてLANモードで動かす" >&2
         exit 1
     fi
 }
@@ -65,17 +80,18 @@ check_interface() {
     [[ -d /sys/class/net/$IF ]] || die "インターフェース $IF が無い。ip -br link で確認しろ"
     [[ -d /sys/class/net/$IF/wireless ]] && die "$IF は無線。有線インターフェースを指定しろ"
 
+    # LANモードは接続を切り替えないので、NetworkManagerの管理下でなくてよい
+    ((LAN_MODE)) && return
+
     local state
     state=$(nmcli -t -f DEVICE,STATE device status | awk -F: -v d="$IF" '$1 == d { print $2 }')
     [[ -n $state ]] || die "$IF がNetworkManagerから見えない"
     [[ $state == unmanaged ]] && die "$IF はNetworkManagerの管理外。nmcliで切り替えられないので止める"
 }
 
-# ネットワーク越しのマウント（NFS・SMBなど）が $IF を通っていたら止める。
-# 計測中は $IF が元のネットワークから切れるので、hardマウントの /home などに
-# 触ったプロセスがすべて固まり、PC全体がフリーズしたようになる
-check_network_mounts() {
-    local src target opts addr host dev hits=()
+# $IF を通っているネットワーク越しのマウント（NFS・SMBなど）を「マウント先（元）」の形で列挙する
+mounts_via_if() {
+    local src target opts addr host dev
     while read -r src target opts; do
         addr=$(grep -oE '(^|,)addr=[^,]+' <<<"$opts" | head -n 1 | cut -d= -f2)
         if [[ -z $addr ]]; then
@@ -88,16 +104,32 @@ check_network_mounts() {
         fi
         [[ -n $addr ]] || continue
         dev=$(ip route get "$addr" 2>/dev/null | grep -oE ' dev [^ ]+' | head -n 1 | cut -d' ' -f3)
-        [[ $dev == "$IF" ]] && hits+=("$(printf '%b' "$target")（$src）")
+        [[ $dev == "$IF" ]] && echo "$(printf '%b' "$target")（$src）"
     done < <(findmnt -rn -t nfs,nfs4,cifs,smb3,fuse.sshfs,glusterfs,ceph -o SOURCE,TARGET,OPTIONS)
+}
 
+# ネットワーク越しのマウントが $IF を通っていたら止める（LANモードでは注意だけ出す）。
+# $IF がそのネットワークから切れると、hardマウントの /home などに
+# 触ったプロセスがすべて固まり、PC全体がフリーズしたようになる
+check_network_mounts() {
+    local hits=()
+    mapfile -t hits < <(mounts_via_if)
     ((${#hits[@]})) || return 0
+
+    if ((LAN_MODE)); then
+        echo "注意: 次のネットワークマウントが $IF を通っている:"
+        printf '  %s\n' "${hits[@]}"
+        echo "このPCのケーブルは差し替えるな。抜いている間、PC全体が固まる。"
+        echo "検査するケーブルは相手のPC側に挿し、計測は相手のPCから始めろ。"
+        return 0
+    fi
+
     echo "エラー: 次のネットワークマウントが $IF を通っている:" >&2
     printf '  %s\n' "${hits[@]}" >&2
     cat >&2 <<EOF
 計測中は $IF が元のネットワークから切れるため、これらに触ったプロセスが固まり、
 PC全体がフリーズしたようになる。次のどれかで計測しろ:
-  - 相手のPCと直結せず、ハブ（スイッチ）経由で同じネットワークに繋ぐ
+  - -p 相手IP を付けてLANモードで動かし、ハブ経由で同じネットワークの相手と測る
   - USB LANアダプタなど、別の有線ポートを計測に使う
 EOF
     exit 1
@@ -259,6 +291,26 @@ ensure_profile_active() {
     return 1
 }
 
+# ---------- LANモード ----------
+
+# 相手へ $IF 経由で届くまで待つ。差し替え直後はDHCPなどでアドレスが付くまで時間がかかる
+wait_lan_peer() {
+    local i dev
+    for ((i = 0; i < LAN_TIMEOUT; i++)); do
+        dev=$(ip route get "$PEER" 2>/dev/null | grep -oE ' dev [^ ]+' | head -n 1 | cut -d' ' -f3)
+        if [[ $dev == "$IF" ]] && ping -c 1 -W 1 -I "$IF" "$PEER" >/dev/null 2>&1; then
+            return 0
+        fi
+        sleep 1
+    done
+    if [[ -n $dev && $dev != "$IF" ]]; then
+        echo "相手 $PEER への通信が $dev を通る。$IF 以外（Wi-Fiなど）を切ってからやり直せ"
+    else
+        echo "$LAN_TIMEOUT 秒待っても相手 $PEER に届かない。$IF にIPv4アドレスが付いているか、相手が動いているか確認しろ"
+    fi
+    return 1
+}
+
 # ---------- iperf3の待ち受け ----------
 
 start_server() {
@@ -362,9 +414,10 @@ find_peer() {
 
 # iperf3を1方向実行してMbpsを出す。$@ はiperf3への追加引数
 run_iperf() {
-    local out mbps err i
+    local out mbps err i target="$PEER%$IF"
+    ((LAN_MODE)) && target=$PEER
     for ((i = 0; i < 5; i++)); do
-        out=$(timeout $((DURATION + 20)) iperf3 -c "$PEER%$IF" -p "$IPERF_PORT" \
+        out=$(timeout $((DURATION + 20)) iperf3 -c "$target" -p "$IPERF_PORT" \
             -t "$DURATION" --connect-timeout 3000 -J "$@" 2>/dev/null)
         if mbps=$(jq -er '.end.sum_received.bits_per_second / 1e6 | floor' <<<"$out" 2>/dev/null); then
             echo "$mbps"
@@ -377,6 +430,7 @@ run_iperf() {
             continue
         fi
         echo "  iperf3 失敗: ${err:-応答なし（相手の lcc.sh やファイアウォールを確認しろ）}" >&2
+        ((LAN_MODE)) && echo "  相手のファイアウォールで TCP $IPERF_PORT を開ける必要がある（README参照）" >&2
         return 1
     done
     return 1
@@ -389,7 +443,13 @@ read_counter() {
 # 判定文を返す。引数: リンク速度, 送信Mbps, 受信Mbps, エラー増分, 相手の最大速度
 judge() {
     local speed=$1 tx=$2 rx=$3 errs=$4 partner=$5
-    local result
+    local result ref=$speed ref_name="リンク速度"
+
+    # LANモードでは、経路の上限がリンク速度より低ければそちらを基準にする
+    if ((LAN_MODE && PATH_MAX < speed)); then
+        ref=$PATH_MAX
+        ref_name="経路の上限（${PATH_MAX}Mbps）"
+    fi
 
     if ((speed <= 0)); then
         result="リンク速度が読めない"
@@ -397,8 +457,8 @@ judge() {
         result="断線または2対配線のケーブル（${speed}Mbps）"
     elif [[ -z $tx || -z $rx ]]; then
         result="計測失敗"
-    elif (((tx < rx ? tx : rx) * 100 < speed * OK_RATIO)); then
-        result="実測がリンク速度の${OK_RATIO}%未満。ノイズか接触不良"
+    elif (((tx < rx ? tx : rx) * 100 < ref * OK_RATIO)); then
+        result="実測が${ref_name}の${OK_RATIO}%未満。ノイズか接触不良"
     elif ((speed >= 2500)); then
         result="${speed}Mbps対応"
     elif [[ -n $LOCAL_MAX ]] && ((LOCAL_MAX < 2500)); then
@@ -455,7 +515,7 @@ measure() {
     fi
     sleep 2   # オートネゴシエーション直後の値の揺れを避ける
 
-    if ! ensure_profile_active; then
+    if ((!LAN_MODE)) && ! ensure_profile_active; then
         echo "計測用の接続を有効にできなかった"
         return
     fi
@@ -466,7 +526,16 @@ measure() {
     echo "リンク速度: ${speed}Mbps / ${duplex}"
     [[ -n $partner ]] && echo "相手ポートの最大速度: ${partner}Mbps"
 
-    if ((speed > 100)) && find_peer; then
+    local reachable=0
+    if ((speed > 100)); then
+        if ((LAN_MODE)); then
+            wait_lan_peer && reachable=1
+        else
+            find_peer && reachable=1
+        fi
+    fi
+
+    if ((reachable)); then
         err0=$(read_counter rx_errors)
         crc0=$(read_counter rx_crc_errors)
         echo "送信を計測中（${DURATION}秒）..."
@@ -488,10 +557,12 @@ measure() {
 # ---------- メイン ----------
 
 main() {
-    while getopts "t:ylh" opt; do
+    while getopts "t:p:m:ylh" opt; do
         case $opt in
         l) list_ports; exit 0 ;;
         t) DURATION=$OPTARG ;;
+        p) LAN_MODE=1; PEER=$OPTARG ;;
+        m) PATH_MAX=$OPTARG ;;
         y) ASSUME_YES=1 ;;
         h) usage; exit 0 ;;
         *) usage >&2; exit 1 ;;
@@ -501,16 +572,27 @@ main() {
     (($# == 1)) || { usage >&2; exit 1; }
     IF=$1
     [[ $DURATION =~ ^[1-9][0-9]*$ ]] || die "-t には正の整数を渡せ"
+    if ((LAN_MODE)); then
+        [[ $PEER =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]] || die "-p には相手のIPv4アドレスを渡せ（例: 192.168.1.50）"
+        PATH_MAX=${PATH_MAX:-$LAN_PATH_MAX}
+        [[ $PATH_MAX =~ ^[1-9][0-9]*$ ]] || die "-m には正の整数（Mbps）を渡せ"
+    else
+        [[ -z $PATH_MAX ]] || die "-m は -p と一緒に使え"
+    fi
 
     check_commands
     check_interface
     check_network_mounts
-    check_permissions
+    ((LAN_MODE)) || check_permissions
     show_nic_info
 
     if ((!ASSUME_YES)); then
         echo
-        echo "計測中、このPCは $IF で繋がっているネットワークから切れる。"
+        if ((LAN_MODE)); then
+            echo "LANモード: 接続は切り替えず、ハブ経由で $PEER と計測する（経路の上限 ${PATH_MAX}Mbps）。"
+        else
+            echo "計測中、このPCは $IF で繋がっているネットワークから切れる。"
+        fi
         read -r -p "続けるか？ [y/N] " ans
         [[ $ans == [yY] ]] || exit 0
     fi
@@ -518,7 +600,7 @@ main() {
     trap cleanup EXIT
     trap 'exit 130' INT TERM
 
-    setup_profile
+    ((LAN_MODE)) || setup_profile
     start_server
 
     echo
