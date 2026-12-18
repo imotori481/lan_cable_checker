@@ -51,7 +51,7 @@ die() {
 
 check_commands() {
     local missing=() c
-    for c in iperf3 ethtool jq nmcli ping ip ss timeout; do
+    for c in iperf3 ethtool jq nmcli ping ip ss timeout findmnt; do
         command -v "$c" >/dev/null 2>&1 || missing+=("$c")
     done
     if ((${#missing[@]})); then
@@ -69,6 +69,38 @@ check_interface() {
     state=$(nmcli -t -f DEVICE,STATE device status | awk -F: -v d="$IF" '$1 == d { print $2 }')
     [[ -n $state ]] || die "$IF がNetworkManagerから見えない"
     [[ $state == unmanaged ]] && die "$IF はNetworkManagerの管理外。nmcliで切り替えられないので止める"
+}
+
+# ネットワーク越しのマウント（NFS・SMBなど）が $IF を通っていたら止める。
+# 計測中は $IF が元のネットワークから切れるので、hardマウントの /home などに
+# 触ったプロセスがすべて固まり、PC全体がフリーズしたようになる
+check_network_mounts() {
+    local src target opts addr host dev hits=()
+    while read -r src target opts; do
+        addr=$(grep -oE '(^|,)addr=[^,]+' <<<"$opts" | head -n 1 | cut -d= -f2)
+        if [[ -z $addr ]]; then
+            case $src in
+            //*) host=${src#//}; host=${host%%/*} ;;   # //server/share
+            *:*) host=${src%%:*} ;;                    # server:/path
+            *) continue ;;
+            esac
+            addr=$(getent ahosts "$host" 2>/dev/null | awk '{ print $1; exit }')
+        fi
+        [[ -n $addr ]] || continue
+        dev=$(ip route get "$addr" 2>/dev/null | grep -oE ' dev [^ ]+' | head -n 1 | cut -d' ' -f3)
+        [[ $dev == "$IF" ]] && hits+=("$(printf '%b' "$target")（$src）")
+    done < <(findmnt -rn -t nfs,nfs4,cifs,smb3,fuse.sshfs,glusterfs,ceph -o SOURCE,TARGET,OPTIONS)
+
+    ((${#hits[@]})) || return 0
+    echo "エラー: 次のネットワークマウントが $IF を通っている:" >&2
+    printf '  %s\n' "${hits[@]}" >&2
+    cat >&2 <<EOF
+計測中は $IF が元のネットワークから切れるため、これらに触ったプロセスが固まり、
+PC全体がフリーズしたようになる。次のどれかで計測しろ:
+  - 相手のPCと直結せず、ハブ（スイッチ）経由で同じネットワークに繋ぐ
+  - USB LANアダプタなど、別の有線ポートを計測に使う
+EOF
+    exit 1
 }
 
 check_permissions() {
@@ -472,6 +504,7 @@ main() {
 
     check_commands
     check_interface
+    check_network_mounts
     check_permissions
     show_nic_info
 
