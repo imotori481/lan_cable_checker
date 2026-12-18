@@ -100,6 +100,7 @@ mounts_via_if() {
             *:*) host=${src%%:*} ;;                    # server:/path
             *) continue ;;
             esac
+            host=${host#*@}   # user@server:/path（sshfs）
             addr=$(getent ahosts "$host" 2>/dev/null | awk '{ print $1; exit }')
         fi
         [[ -n $addr ]] || continue
@@ -249,6 +250,11 @@ setup_profile() {
     ORIG_UUID=$(active_uuid)
     if [[ -n $ORIG_UUID ]]; then
         ORIG_NAME=$(nmcli -g connection.id connection show uuid "$ORIG_UUID" 2>/dev/null)
+    fi
+    # 前回の計測用の接続が残って有効なままなら、元の接続は無いものとして扱う
+    if [[ $ORIG_NAME == "$PROFILE_NAME" ]]; then
+        ORIG_UUID=""
+        ORIG_NAME=""
     fi
 
     # 前回強制終了したときの残りを消す
