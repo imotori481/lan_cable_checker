@@ -3,6 +3,7 @@
 # 2台のUbuntu 24.04で同じスクリプトを起動し、どちらからでも計測できる。
 #
 # 使い方: ./lcc.sh [-t 秒数] [-y] <インターフェース名>
+#         ./lcc.sh -l    （有線ポートの一覧と対応速度を表示するだけ）
 
 set -uo pipefail
 export LC_ALL=C.UTF-8   # nmcli・ethtool・pingの出力を英語に固定して解析する
@@ -30,7 +31,9 @@ CLEANED=0
 usage() {
     cat <<EOF
 使い方: $0 [-t 秒数] [-y] <インターフェース名>
+        $0 -l
 
+  -l       有線ポートの一覧と対応速度を表示する。設定は何も変えない
   -t 秒数  iperf3の1方向あたりの計測秒数（既定: $DURATION）
   -y       開始前の確認を省く
 
@@ -93,6 +96,65 @@ link_modes() {
 # リンクモード一覧の最大速度（Mbps）。読めなければ空
 max_speed() {
     link_modes "$1" | grep -oE '[0-9]+base' | sed 's/base$//' | sort -n | tail -n 1
+}
+
+# Mbpsを読みやすい単位にする（2500 → 2.5Gbps）
+fmt_speed() {
+    if (($1 >= 1000)); then
+        awk -v s="$1" 'BEGIN { printf "%gGbps", s / 1000 }'
+    else
+        printf "%sMbps" "$1"
+    fi
+}
+
+# 物理的な有線インターフェースを列挙する（仮想・無線・ループバックを除く）
+wired_interfaces() {
+    local path dev
+    for path in /sys/class/net/*; do
+        dev=${path##*/}
+        [[ -e $path/device && ! -d $path/wireless ]] || continue
+        [[ $(cat "$path/type" 2>/dev/null) == 1 ]] || continue
+        echo "$dev"
+    done
+}
+
+list_ports() {
+    command -v ethtool >/dev/null 2>&1 || die "ethtool が無い。sudo apt install ethtool で入れろ"
+
+    local IF driver max partner speed duplex found=0
+    for IF in $(wired_interfaces); do
+        found=1
+        driver=$(ethtool -i "$IF" 2>/dev/null | awk -F': ' '$1 == "driver" { print $2 }')
+        max=$(max_speed "Supported link modes")
+
+        echo "$IF（ドライバ: ${driver:-不明}）"
+        if [[ -n $max ]]; then
+            echo "  最大速度: $(fmt_speed "$max")"
+            echo "  対応モード: $(link_modes "Supported link modes" | xargs)"
+        else
+            echo "  最大速度: 読めない"
+        fi
+
+        if [[ $(cat "/sys/class/net/$IF/carrier" 2>/dev/null) == 1 ]]; then
+            speed=$(cat "/sys/class/net/$IF/speed" 2>/dev/null || echo -1)
+            duplex=$(cat "/sys/class/net/$IF/duplex" 2>/dev/null || echo unknown)
+            partner=$(max_speed "Link partner advertised link modes")
+            echo "  状態: リンク中 $(fmt_speed "$speed") / $duplex"
+            [[ -n $partner ]] && echo "  相手ポートの最大速度: $(fmt_speed "$partner")"
+        else
+            echo "  状態: ケーブル未接続"
+        fi
+
+        if [[ -z $max ]]; then
+            echo "  2.5Gbps: 判断できない"
+        elif ((max >= 2500)); then
+            echo "  2.5Gbps: 対応"
+        else
+            echo "  2.5Gbps: 非対応"
+        fi
+        echo
+    done
+    ((found)) || echo "有線ポートが見つからない"
 }
 
 show_nic_info() {
@@ -326,8 +388,21 @@ csv_field() {
     printf '"%s"' "$s"
 }
 
+result_file() {
+    echo "$RESULT_DIR/lcc-$(hostname)-$(date +%Y%m%d).csv"
+}
+
+# 空欄のときに使う連番（今日のCSVの次の行番号）
+next_number() {
+    local file n=1
+    file=$(result_file)
+    [[ -f $file ]] && n=$(wc -l <"$file")
+    printf 'No.%03d' "$n"
+}
+
 write_result() {
-    local file="$RESULT_DIR/lcc-$(hostname)-$(date +%Y%m%d).csv"
+    local file
+    file=$(result_file)
     mkdir -p "$RESULT_DIR"
     [[ -f $file ]] || echo "日時,ラベル,リンク速度,二重,送信Mbps,受信Mbps,エラー増分,判定" >"$file"
     local IFS=,
@@ -381,8 +456,9 @@ measure() {
 # ---------- メイン ----------
 
 main() {
-    while getopts "t:yh" opt; do
+    while getopts "t:ylh" opt; do
         case $opt in
+        l) list_ports; exit 0 ;;
         t) DURATION=$OPTARG ;;
         y) ASSUME_YES=1 ;;
         h) usage; exit 0 ;;
@@ -413,13 +489,18 @@ main() {
     start_server
 
     echo
-    echo "ケーブルを差し替えてから、ケーブル名を入力して Enter。q で終了。"
+    cat <<EOF
+ケーブル（ハブ）を差し替えてから、名前を入力して Enter。q で終了。
+名前は結果のCSVで見分けるための目印。自由に付けてよい。
+  例: No.12（テープで番号を貼っておく）, 青-3m, 白-CAT6-1m, ハブ-BUFFALO
+空欄で Enter すると連番（No.001 など）を付ける。
+EOF
     local label
     while :; do
         echo
-        read -r -p "ケーブル名: " label || break
+        read -r -p "名前 [空欄で $(next_number)]: " label || break
         [[ $label == q ]] && break
-        [[ -n $label ]] || continue
+        [[ -n $label ]] || label=$(next_number)
         measure "$label"
     done
 }
