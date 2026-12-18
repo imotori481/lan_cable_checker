@@ -268,7 +268,7 @@ cleanup() {
         if nmcli --wait 10 connection up uuid "$ORIG_UUID" >/dev/null 2>&1; then
             echo "元の接続（$ORIG_NAME）に戻した"
         else
-            echo "元の接続（$ORIG_NAME）にまだ戻せない。研究室のケーブルを挿してから次を実行しろ:"
+            echo "元の接続（$ORIG_NAME）にまだ戻せない。元のネットワークのケーブルを挿してから次を実行しろ:"
             echo "  nmcli connection up \"$ORIG_NAME\""
         fi
     fi
@@ -319,7 +319,7 @@ find_peer() {
     if ((${#peers[@]} == 1)); then
         PEER=${peers[0]}
     else
-        echo "複数の機器が応答した。ハブが研究室のネットワークに繋がっていないか確認しろ"
+        echo "複数の機器が応答した。ハブが他のネットワークに繋がっていないか確認しろ"
         local PS3="計測相手の番号: "
         select p in "${peers[@]}"; do
             [[ -n $p ]] && { PEER=$p; break; }
@@ -477,7 +477,7 @@ main() {
 
     if ((!ASSUME_YES)); then
         echo
-        echo "計測中、このPCは $IF 側のネットワーク（研究室など）から切れる。"
+        echo "計測中、このPCは $IF で繋がっているネットワークから切れる。"
         read -r -p "続けるか？ [y/N] " ans
         [[ $ans == [yY] ]] || exit 0
     fi
